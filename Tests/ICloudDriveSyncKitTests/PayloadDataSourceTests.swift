@@ -168,6 +168,23 @@ final class PayloadDataSourceTests: XCTestCase {
         XCTAssertTrue(secondWrites.contains(itemBURL), "missing cloud items listed by the local data source should be re-uploaded to repair partial backups")
     }
 
+    func testSuccessfulExportClearsAManifestOnlyDataChange() async throws {
+        let tempCloud = TempDirectory()
+        let store = InMemoryCloudStore()
+        let backupURL = tempCloud.url.appendingPathComponent("Backup.json")
+        let source = try makeSource()
+        try source.replaceData(manifest: Data("manifest".utf8), items: ["a": Data("A".utf8)])
+        let engine = makeEngine(source: source, backupURL: backupURL, store: store)
+
+        engine.notifyDataChanged()
+        XCTAssertTrue(engine.hasPendingChanges)
+
+        await engine.syncManually()
+
+        XCTAssertTrue(engine.syncOutcome.isSuccess)
+        XCTAssertFalse(engine.hasPendingChanges)
+    }
+
     private func makeSource() throws -> ICloudDriveSyncPayloadDataSource {
         try ICloudDriveSyncPayloadDataSource(storageDirectory: tempDir.url.appendingPathComponent("Payload", isDirectory: true))
     }

@@ -601,6 +601,10 @@ references, from whatever periodic/maintenance pass makes sense for your app.
   `Preferences.json` rewrite; a note edit auto-syncs as one item file (plus
   a small manifest) — never both, never the whole collection, unless both
   genuinely changed.
+  Calling `notifyDataChanged()` with no ids at all marks a manifest-only
+  change (a category, an ordering — anything that isn't one item's
+  content): the next automatic sync rewrites the manifest and envelope and
+  uploads no item file.
 - Restore is the mirror image: a Data restore (`applyRestoredData`) always
   runs when there's a backup to restore; a Preferences restore
   (`applyRestoredPreferences`) runs alongside it on a best-effort basis — a

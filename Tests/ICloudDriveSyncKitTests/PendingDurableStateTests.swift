@@ -55,6 +55,21 @@ final class PendingDurableStateTests: XCTestCase {
         XCTAssertTrue(snapshot.hasPendingPreferencesChange)
     }
 
+    func testManifestOnlyDataChangeIsPendingAndSurvivesANewEngineInstance() {
+        let firstLaunch = makeEngine()
+        XCTAssertFalse(firstLaunch.hasPendingChanges)
+        firstLaunch.notifyDataChanged()
+        XCTAssertTrue(firstLaunch.hasPendingChanges)
+
+        let relaunched = makeEngine()
+        let snapshot = relaunched.makeDiagnosticsSnapshot()
+
+        XCTAssertTrue(snapshot.hasPendingChanges)
+        XCTAssertEqual(snapshot.pendingItemCount, 0)
+        XCTAssertEqual(snapshot.pendingDeletedItemCount, 0)
+        XCTAssertFalse(snapshot.hasPendingPreferencesChange)
+    }
+
     func testDeletedItemIDsWinOverChangedItemIDsAcrossRelaunch() {
         let firstLaunch = makeEngine()
         firstLaunch.notifyDataChanged(changedItemIDs: ["note-1", "note-2"], deletedItemIDs: ["note-2", "note-3"])

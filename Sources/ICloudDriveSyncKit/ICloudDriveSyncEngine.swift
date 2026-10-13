@@ -302,7 +302,13 @@ public final class ICloudDriveSyncEngine: ObservableObject {
     /// example that reads this).
     public var messages: ICloudDriveSyncConfig.Messages { config.messages }
     public var hasPendingChanges: Bool {
-        !pendingItemIDs.isEmpty || !pendingDeletedItemIDs.isEmpty || hasPendingPreferencesChange
+        hasPendingDataChanges || hasPendingPreferencesChange
+    }
+
+    /// Whether the Data lane has anything to export — a changed or deleted
+    /// item, or a manifest-only change (see `hasPendingManifestChange`).
+    private var hasPendingDataChanges: Bool {
+        !pendingItemIDs.isEmpty || !pendingDeletedItemIDs.isEmpty || hasPendingManifestChange
     }
 
     private let config: ICloudDriveSyncConfig
@@ -397,6 +403,13 @@ public final class ICloudDriveSyncEngine: ObservableObject {
     /// to partition (Preferences is always one whole-file blob), so this is
     /// just a flag rather than a set of ids.
     private var hasPendingPreferencesChange = false
+    /// Set by a `notifyDataChanged()` call that names no item at all — the
+    /// host's way of saying "something in the manifest changed" (a
+    /// category, an ordering, anything that isn't one item's content).
+    /// Without this an automatic sync had nothing in `pendingItemIDs`/
+    /// `pendingDeletedItemIDs` to tell it the Data lane needed exporting,
+    /// and such a change stayed local until some item happened to change.
+    private var hasPendingManifestChange = false
     private var pendingAutoSyncTask: Task<Void, Never>?
     private var hasResolvedNetworkPath = false
     private var didRunStartupCheck = false
@@ -530,12 +543,19 @@ public final class ICloudDriveSyncEngine: ObservableObject {
     /// to flip `settings.iCloudPendingChanges = true`. Schedules a debounced
     /// auto-sync if `autoSyncMode` allows one right now. See
     /// `notifyPreferencesChanged()` for the Preferences-lane equivalent.
+    ///
+    /// Calling this with no ids at all means "the manifest changed, no
+    /// item did" — the next sync, automatic included, rewrites the manifest
+    /// and envelope without re-uploading any item file.
     public func notifyDataChanged(changedItemIDs: Set<String> = [], deletedItemIDs: Set<String> = []) {
         pendingItemIDs.formUnion(changedItemIDs)
         for id in deletedItemIDs {
             pendingItemIDs.remove(id)
         }
         pendingDeletedItemIDs.formUnion(deletedItemIDs)
+        if changedItemIDs.isEmpty && deletedItemIDs.isEmpty {
+            hasPendingManifestChange = true
+        }
         persistPendingChanges()
         scheduleBackgroundSyncIfNeeded()
         scheduleAutoSyncIfNeeded()
@@ -571,7 +591,7 @@ public final class ICloudDriveSyncEngine: ObservableObject {
         pendingAutoSyncTask?.cancel()
         pendingAutoSyncTask = nil
         guard autoSyncMode != .off,
-              !pendingItemIDs.isEmpty || !pendingDeletedItemIDs.isEmpty || hasPendingPreferencesChange else { return }
+              hasPendingChanges else { return }
         Task { await syncToICloud(isAutomatic: true) }
         scheduleBackgroundSyncIfNeeded()
     }
@@ -1103,6 +1123,7 @@ public final class ICloudDriveSyncEngine: ObservableObject {
             try await ICloudDriveFileIO.coordinatedDeleteItem(at: backupURL.deletingLastPathComponent())
             pendingItemIDs.removeAll()
             pendingDeletedItemIDs.removeAll()
+            hasPendingManifestChange = false
             hasPendingPreferencesChange = false
             persistPendingChanges()
             setLastSyncAt(nil)
@@ -1279,7 +1300,7 @@ public final class ICloudDriveSyncEngine: ObservableObject {
         }
 
         if autoSyncCanRun,
-           !pendingItemIDs.isEmpty || !pendingDeletedItemIDs.isEmpty || hasPendingPreferencesChange,
+           hasPendingChanges,
            !isSyncing,
            !isInitialRestoreBlocking {
             scheduleAutoSyncIfNeeded()
@@ -1371,7 +1392,7 @@ public final class ICloudDriveSyncEngine: ObservableObject {
         }
         isSyncing = false
         isInitialRestoreBlocking = false
-        if !pendingItemIDs.isEmpty || !pendingDeletedItemIDs.isEmpty || hasPendingPreferencesChange {
+        if hasPendingChanges {
             scheduleAutoSyncIfNeeded()
         }
     }
@@ -1407,7 +1428,7 @@ public final class ICloudDriveSyncEngine: ObservableObject {
         // actually have pending changes — this is the whole point of the
         // Data/Preferences split: a settings-only change should never
         // re-upload the Data lane, and vice versa.
-        let shouldExportData = !isAutomatic || !pendingItemIDs.isEmpty || !pendingDeletedItemIDs.isEmpty
+        let shouldExportData = !isAutomatic || hasPendingDataChanges
         let shouldExportPreferences = !isAutomatic || hasPendingPreferencesChange
 
         do {
@@ -1482,6 +1503,18 @@ public final class ICloudDriveSyncEngine: ObservableObject {
             logEvent("icloud_missing_cloud_items_requeued", [
                 "count": String(missingCloudItemIDs.count)
             ], level: .warning)
+        }
+        // Cleared as of the manifest snapshot taken on the next line, not
+        // when the upload finishes: a manifest change that arrives while
+        // this export is still uploading isn't in that snapshot and has to
+        // stay pending for the next one. Put back if this export fails.
+        let isExportingManifestChange = hasPendingManifestChange
+        hasPendingManifestChange = false
+        var didFinishExport = false
+        defer {
+            if !didFinishExport && isExportingManifestChange {
+                hasPendingManifestChange = true
+            }
         }
         let payload = dataSource.exportData(
             changedItemIDs: isFullExport ? nil : pendingItemIDs.union(missingCloudItemIDs),
@@ -1612,6 +1645,7 @@ public final class ICloudDriveSyncEngine: ObservableObject {
         // applied locally, stays in `pendingItemIDs` and is retried next
         // sync; `resolvedByApplyingCloud` clears the ones that *were*
         // resolved even though they were never uploaded.
+        didFinishExport = true
         let exportedIDs = result.exportedItemIDs
         let deletedIDs = pendingDeletedItemIDs
         pendingItemIDs.subtract(exportedIDs)
@@ -1859,6 +1893,7 @@ public final class ICloudDriveSyncEngine: ObservableObject {
             setBackupByteCount(recomputedBackupByteCount())
             pendingItemIDs.removeAll()
             pendingDeletedItemIDs.removeAll()
+            hasPendingManifestChange = false
             hasPendingPreferencesChange = false
             persistPendingChanges()
             // The restored envelope is now this device's known-good view of
@@ -2523,11 +2558,13 @@ public final class ICloudDriveSyncEngine: ObservableObject {
     private var pendingItemIDsKey: String { config.userDefaultsKeyPrefix + "pendingItemIDs" }
     private var pendingDeletedItemIDsKey: String { config.userDefaultsKeyPrefix + "pendingDeletedItemIDs" }
     private var pendingPreferencesChangeKey: String { config.userDefaultsKeyPrefix + "pendingPreferencesChange" }
+    private var pendingManifestChangeKey: String { config.userDefaultsKeyPrefix + "pendingManifestChange" }
 
     private func restorePendingChanges() {
         pendingItemIDs = Set(defaults.stringArray(forKey: pendingItemIDsKey) ?? [])
         pendingDeletedItemIDs = Set(defaults.stringArray(forKey: pendingDeletedItemIDsKey) ?? [])
         hasPendingPreferencesChange = defaults.bool(forKey: pendingPreferencesChangeKey)
+        hasPendingManifestChange = defaults.bool(forKey: pendingManifestChangeKey)
 
         for id in pendingDeletedItemIDs {
             pendingItemIDs.remove(id)
@@ -2551,6 +2588,12 @@ public final class ICloudDriveSyncEngine: ObservableObject {
             defaults.set(true, forKey: pendingPreferencesChangeKey)
         } else {
             defaults.removeObject(forKey: pendingPreferencesChangeKey)
+        }
+
+        if hasPendingManifestChange {
+            defaults.set(true, forKey: pendingManifestChangeKey)
+        } else {
+            defaults.removeObject(forKey: pendingManifestChangeKey)
         }
     }
 
