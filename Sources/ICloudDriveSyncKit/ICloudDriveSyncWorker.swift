@@ -390,7 +390,7 @@ struct ICloudDriveSyncWorker {
         io: IOPrimitives,
         onProgress: (ICloudDriveSyncProgressPhase, Int, Int?, String?) async -> Void
     ) async throws -> Data? {
-        guard FileManager.default.fileExists(atPath: preferencesURL.path) else {
+        guard ICloudDriveFileIO.ubiquitousItemExists(at: preferencesURL) else {
             return nil
         }
 
@@ -412,7 +412,7 @@ struct ICloudDriveSyncWorker {
         io: IOPrimitives,
         onProgress: (ICloudDriveSyncProgressPhase, Int, Int?, String?) async -> Void
     ) async throws -> RawRestoreResult? {
-        guard FileManager.default.fileExists(atPath: backupURL.path) else {
+        guard ICloudDriveFileIO.ubiquitousItemExists(at: backupURL) else {
             return nil
         }
 
@@ -480,7 +480,7 @@ struct ICloudDriveSyncWorker {
             return .missing(RawRestoreItemIssue(itemID: itemID, reason: .missingFile, errorDescription: nil))
         }
         let itemURL = ICloudDriveFileIO.itemURL(for: itemID, in: itemsURL)
-        guard FileManager.default.fileExists(atPath: itemURL.path) else {
+        guard ICloudDriveFileIO.ubiquitousItemExists(at: itemURL) else {
             return .missing(RawRestoreItemIssue(itemID: itemID, reason: .missingFile, errorDescription: nil))
         }
         do {
@@ -618,7 +618,7 @@ struct ICloudDriveSyncWorker {
         envelopeURL: URL,
         io: IOPrimitives
     ) async -> ConflictCheckResult {
-        guard FileManager.default.fileExists(atPath: envelopeURL.path),
+        guard ICloudDriveFileIO.ubiquitousItemExists(at: envelopeURL),
               let envelopeData = try? await io.download(envelopeURL),
               let envelope = try? JSONDecoder.icloudDriveSync.decode(BackupEnvelope.self, from: envelopeData),
               envelope.deviceID != ourDeviceID else {

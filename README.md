@@ -611,6 +611,36 @@ references, from whatever periodic/maintenance pass makes sense for your app.
   missing or unreadable `Preferences.json` (e.g. a backup written before an
   app adopted this lane) never fails or blocks the Data restore next to it.
 
+## Not losing a backup, and knowing it's really there
+
+A sync writes files into this device's copy of the iCloud container; the
+system uploads them afterwards, when it can. Three things follow from that,
+and the engine has a hook for each:
+
+- **Is it actually uploaded?** `uploadStatus` / `lastUploadConfirmedAt`
+  (refreshed after every sync and by `refreshUploadStatus()`) report what
+  iCloud itself says: files still waiting, an upload error, the account out
+  of storage. `lastSyncAt` only means "written here". The settings section
+  shows a line for it; surface `uploadStatus?.isQuotaExceeded` in your own
+  UI too if a silent backup stall would matter to your users.
+- **Is there already a backup this install hasn't seen?** Right after an
+  install — or offline, or with iCloud turned off for cellular data — the
+  local container can be empty although a backup exists, and an export made
+  then replaces that backup's index. `checkForExistingBackup()` asks iCloud
+  directly and only answers `.absent` once a probe file has been confirmed
+  uploaded; otherwise `.undetermined`. Pair it with
+  `ICloudDriveSyncDataSource.canExportData()`: return `false` until you
+  have restored the existing backup or been told there is none, and no
+  export — automatic, manual or snapshot — will run.
+- **Is it still the same iCloud account?** `didICloudAccountChangeAtLaunch`
+  and `onICloudAccountChanged` tell you when it isn't. The engine has
+  already dropped its per-account state by then; treat the new account as
+  a first run.
+
+A failed restore no longer leaves auto sync switched off for good: the mode
+that was on comes back as soon as the unrestored backup is restored or
+deliberately overwritten.
+
 ## Deliberate trade-offs vs. a hand-rolled, single-app implementation
 
 - **Auto-sync mode isn't carried inside the backup itself.** The engine

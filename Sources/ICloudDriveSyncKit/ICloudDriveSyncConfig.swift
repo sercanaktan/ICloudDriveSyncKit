@@ -407,6 +407,16 @@ public struct ICloudDriveSyncConfig: Codable, Sendable {
         /// directly instead, the same way `errorDownloadFailedPrefix` is
         /// used).
         public var errorDeleteBackupFailedPrefix: String
+        /// `syncMessage` when `ICloudDriveSyncDataSource.canExportData()`
+        /// held an export back.
+        public var exportNotReadyMessage: String
+        /// Shown by `ICloudDriveSyncSettingsSection` while files written by
+        /// a sync are still waiting for iCloud to upload them, when iCloud
+        /// reports the account is out of storage, and as the prefix for any
+        /// other upload error iCloud reports (see `ICloudDriveUploadStatus`).
+        public var uploadPendingMessage: String
+        public var uploadStorageFullMessage: String
+        public var uploadFailedPrefix: String
 
         public init(
             iCloudDriveUnavailable: String = "iCloud Drive is not available.",
@@ -443,7 +453,11 @@ public struct ICloudDriveSyncConfig: Codable, Sendable {
             errorImageNotFoundPrefix: String = "This image could not be found in iCloud.",
             deleteBackupConfirmationMessage: String = "This can't be undone. Your iCloud backup will be permanently deleted.",
             deleteBackupSucceededMessage: String = "iCloud backup deleted.",
-            errorDeleteBackupFailedPrefix: String = "iCloud backup could not be deleted."
+            errorDeleteBackupFailedPrefix: String = "iCloud backup could not be deleted.",
+            exportNotReadyMessage: String = "Backup is waiting until iCloud has been checked for an existing backup.",
+            uploadPendingMessage: String = "Waiting to upload to iCloud…",
+            uploadStorageFullMessage: String = "iCloud storage is full. Your latest changes are not backed up.",
+            uploadFailedPrefix: String = "iCloud could not upload your backup."
         ) {
             self.iCloudDriveUnavailable = iCloudDriveUnavailable
             self.noBackupFoundYet = noBackupFoundYet
@@ -480,6 +494,10 @@ public struct ICloudDriveSyncConfig: Codable, Sendable {
             self.deleteBackupConfirmationMessage = deleteBackupConfirmationMessage
             self.deleteBackupSucceededMessage = deleteBackupSucceededMessage
             self.errorDeleteBackupFailedPrefix = errorDeleteBackupFailedPrefix
+            self.exportNotReadyMessage = exportNotReadyMessage
+            self.uploadPendingMessage = uploadPendingMessage
+            self.uploadStorageFullMessage = uploadStorageFullMessage
+            self.uploadFailedPrefix = uploadFailedPrefix
         }
 
         enum CodingKeys: String, CodingKey {
@@ -494,6 +512,7 @@ public struct ICloudDriveSyncConfig: Codable, Sendable {
             case errorImageTooLargeFileSizePrefix, errorImageTooLargeDimensionsPrefix
             case errorImageDecodeFailedPrefix, errorImageEncodeFailedPrefix, errorImageNotFoundPrefix
             case deleteBackupConfirmationMessage, deleteBackupSucceededMessage, errorDeleteBackupFailedPrefix
+            case exportNotReadyMessage, uploadPendingMessage, uploadStorageFullMessage, uploadFailedPrefix
         }
 
         public init(from decoder: Decoder) throws {
@@ -534,6 +553,10 @@ public struct ICloudDriveSyncConfig: Codable, Sendable {
             deleteBackupConfirmationMessage = try c.decodeIfPresent(String.self, forKey: .deleteBackupConfirmationMessage) ?? d.deleteBackupConfirmationMessage
             deleteBackupSucceededMessage = try c.decodeIfPresent(String.self, forKey: .deleteBackupSucceededMessage) ?? d.deleteBackupSucceededMessage
             errorDeleteBackupFailedPrefix = try c.decodeIfPresent(String.self, forKey: .errorDeleteBackupFailedPrefix) ?? d.errorDeleteBackupFailedPrefix
+            exportNotReadyMessage = try c.decodeIfPresent(String.self, forKey: .exportNotReadyMessage) ?? d.exportNotReadyMessage
+            uploadPendingMessage = try c.decodeIfPresent(String.self, forKey: .uploadPendingMessage) ?? d.uploadPendingMessage
+            uploadStorageFullMessage = try c.decodeIfPresent(String.self, forKey: .uploadStorageFullMessage) ?? d.uploadStorageFullMessage
+            uploadFailedPrefix = try c.decodeIfPresent(String.self, forKey: .uploadFailedPrefix) ?? d.uploadFailedPrefix
         }
     }
 }

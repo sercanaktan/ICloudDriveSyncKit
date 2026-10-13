@@ -200,9 +200,61 @@ enum ICloudDriveFileIO {
         throw ICloudDriveSyncError.downloadTimedOut(lastReadError?.localizedDescription)
     }
 
+    /// Whether iCloud has an item at `url`, downloaded or not. Systems that
+    /// keep a not-yet-downloaded iCloud file as a hidden `.<name>.icloud`
+    /// placeholder next to where the real file will appear answer "no" to a
+    /// plain `fileExists` on the real path — which, for a restore, used to
+    /// read as "this backup has no such item".
+    static func ubiquitousItemExists(at url: URL) -> Bool {
+        let fileManager = FileManager.default
+        return fileManager.fileExists(atPath: url.path)
+            || fileManager.fileExists(atPath: placeholderURL(for: url).path)
+    }
+
+    static func placeholderURL(for url: URL) -> URL {
+        url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).icloud")
+    }
+
+    /// How much of `urls` iCloud has actually uploaded. A file that isn't
+    /// an iCloud item at all (or doesn't exist) counts as nothing pending.
+    static func uploadStatus(of urls: [URL]) async -> ICloudDriveUploadStatus {
+        await Task.detached(priority: .utility) {
+            var pendingFileCount = 0
+            var errorDescription: String?
+            var isQuotaExceeded = false
+            for var url in urls {
+                url.removeAllCachedResourceValues()
+                guard let values = try? url.resourceValues(forKeys: [
+                    .isUbiquitousItemKey,
+                    .ubiquitousItemIsUploadedKey,
+                    .ubiquitousItemUploadingErrorKey
+                ]), values.isUbiquitousItem == true, values.ubiquitousItemIsUploaded != true else { continue }
+                pendingFileCount += 1
+                if let error = values.ubiquitousItemUploadingError {
+                    errorDescription = errorDescription ?? error.localizedDescription
+                    if error.domain == NSCocoaErrorDomain, error.code == NSUbiquitousFileNotUploadedDueToQuotaError {
+                        isQuotaExceeded = true
+                    }
+                }
+            }
+            return ICloudDriveUploadStatus(
+                pendingFileCount: pendingFileCount,
+                errorDescription: errorDescription,
+                isQuotaExceeded: isQuotaExceeded
+            )
+        }.value
+    }
+
     private static func ubiquitousItemState(fileManager: FileManager, downloadURL: URL, pollURL: URL) async -> UbiquitousItemState {
         await Task.detached(priority: .utility) {
             try? fileManager.startDownloadingUbiquitousItem(at: downloadURL)
+
+            // Still only a placeholder: nothing to read yet, and the real
+            // path has no resource values to ask about.
+            if !fileManager.fileExists(atPath: downloadURL.path),
+               fileManager.fileExists(atPath: placeholderURL(for: downloadURL).path) {
+                return UbiquitousItemState(isWaitingForDownload: true, downloadErrorDescription: nil)
+            }
 
             let values = try? pollURL.resourceValues(forKeys: [
                 .isUbiquitousItemKey,

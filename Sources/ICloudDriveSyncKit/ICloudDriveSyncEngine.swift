@@ -52,6 +52,40 @@ public enum ICloudDriveSyncWarning: String, Codable, Sendable {
     case cellularUnavailable
     case busy
     case noRetryableItems
+    case exportNotReady
+}
+
+/// How much of the backup iCloud has actually uploaded. A sync only writes
+/// files into this device's copy of the iCloud container; getting them to
+/// the server is the system's job and happens afterwards — or not, with no
+/// network, with iCloud turned off for cellular data, or with the account
+/// out of storage. Until `isFullyUploaded` the backup exists on this device
+/// only.
+public struct ICloudDriveUploadStatus: Equatable, Sendable {
+    public let pendingFileCount: Int
+    /// Whatever iCloud reports for a file it couldn't upload, if anything.
+    public let errorDescription: String?
+    public let isQuotaExceeded: Bool
+
+    public var isFullyUploaded: Bool { pendingFileCount == 0 }
+
+    public init(pendingFileCount: Int, errorDescription: String? = nil, isQuotaExceeded: Bool = false) {
+        self.pendingFileCount = pendingFileCount
+        self.errorDescription = errorDescription
+        self.isQuotaExceeded = isQuotaExceeded
+    }
+}
+
+/// The answer to `ICloudDriveSyncEngine.checkForExistingBackup()`.
+public enum ICloudDriveBackupPresence: String, Sendable {
+    /// There is a backup in iCloud (downloaded to this device or not).
+    case exists
+    /// iCloud was reached — a file written just now was confirmed uploaded
+    /// — and it reports no backup.
+    case absent
+    /// iCloud couldn't be reached well enough to tell (offline, iCloud off
+    /// for cellular data, storage full, no account). Ask again later.
+    case undetermined
 }
 
 public enum ICloudDriveSyncProgressPhase: String, Codable, Sendable {
@@ -226,6 +260,16 @@ public final class ICloudDriveSyncEngine: ObservableObject {
     @Published public private(set) var lastSyncAt: Date?
     @Published public private(set) var backupByteCount: Int64 = 0
     @Published public private(set) var lastRestoreReport: ICloudDriveRestoreReport?
+    /// `nil` until `refreshUploadStatus()` has looked — which it does after
+    /// every sync and from `refreshBackupStatus()`.
+    @Published public private(set) var uploadStatus: ICloudDriveUploadStatus?
+    /// The last time everything in the backup folder was seen uploaded.
+    /// Unlike `lastSyncAt`, this is evidence the backup is in iCloud.
+    @Published public private(set) var lastUploadConfirmedAt: Date?
+    /// True if the iCloud account this engine's saved state belongs to is
+    /// not the one signed in at `init` — that state has been reset (see
+    /// `onICloudAccountChanged`).
+    public private(set) var didICloudAccountChangeAtLaunch = false
     @Published public private(set) var syncOutcome: ICloudDriveSyncOutcome = .idle
     @Published public private(set) var syncProgress: ICloudDriveSyncProgress = .idle
     @Published public private(set) var lastRestoredHostSchemaMetadata: ICloudDriveHostSchemaMetadata?
@@ -293,6 +337,15 @@ public final class ICloudDriveSyncEngine: ObservableObject {
     /// both most likely to have just been reconciled anyway, making this a
     /// cheap time to also catch any pre-existing orphan.
     public var onRestoreSucceeded: (() -> Void)?
+    /// Called when a different iCloud account is signed in while the app is
+    /// running (`didICloudAccountChangeAtLaunch` covers the case where it
+    /// happened while the app wasn't). By the time this runs the engine has
+    /// forgotten everything it knew about the previous account's backup —
+    /// last sync, conflict and size caches — so the next export is a full
+    /// one. Pending changes are kept. The host should treat the new
+    /// account like a first run: `checkForExistingBackup()`, restore or not,
+    /// then mark its items changed.
+    public var onICloudAccountChanged: (() -> Void)?
     public var itemDisplayNameResolver: ((_ itemID: String) -> String?)?
     public var applyRestoredItemsHandler: ((_ items: [String: Data]) throws -> Void)?
 
@@ -312,6 +365,9 @@ public final class ICloudDriveSyncEngine: ObservableObject {
     }
 
     private let config: ICloudDriveSyncConfig
+    /// False for the test-only initializer, whose "cloud" is whatever URL
+    /// and IO primitives it was handed.
+    private let usesRealICloudContainer: Bool
     private let backupEnvelopeURLProvider: @Sendable () -> URL?
     private let injectedIOPrimitives: ICloudDriveSyncWorker.IOPrimitives?
     private let networkMonitor = ICloudDriveNetworkMonitor()
@@ -403,6 +459,8 @@ public final class ICloudDriveSyncEngine: ObservableObject {
     /// to partition (Preferences is always one whole-file blob), so this is
     /// just a flag rather than a set of ids.
     private var hasPendingPreferencesChange = false
+    private var uploadMonitorTask: Task<Void, Never>?
+    private var identityObserver: NSObjectProtocol?
     /// Set by a `notifyDataChanged()` call that names no item at all — the
     /// host's way of saying "something in the manifest changed" (a
     /// category, an ordering, anything that isn't one item's content).
@@ -435,6 +493,7 @@ public final class ICloudDriveSyncEngine: ObservableObject {
     public init(config: ICloudDriveSyncConfig, userDefaults: UserDefaults = .standard) {
         self.config = config
         self.defaults = userDefaults
+        self.usesRealICloudContainer = true
         self.backupEnvelopeURLProvider = {
             guard FileManager.default.ubiquityIdentityToken != nil,
                   let containerURL = FileManager.default.url(forUbiquityContainerIdentifier: config.containerIdentifier) else {
@@ -468,6 +527,8 @@ public final class ICloudDriveSyncEngine: ObservableObject {
         manifestByteSize = Int64(defaults.integer(forKey: config.userDefaultsKeyPrefix + "manifestByteSize"))
         preferencesByteSize = Int64(defaults.integer(forKey: config.userDefaultsKeyPrefix + "preferencesByteSize"))
         untrackedByteSize = Int64(defaults.integer(forKey: config.userDefaultsKeyPrefix + "untrackedByteSize"))
+        lastUploadConfirmedAt = defaults.object(forKey: config.userDefaultsKeyPrefix + "lastUploadConfirmedAt") as? Date
+        didICloudAccountChangeAtLaunch = resetStateIfICloudAccountChanged()
     }
 
     init(
@@ -478,6 +539,7 @@ public final class ICloudDriveSyncEngine: ObservableObject {
     ) {
         self.config = config
         self.defaults = userDefaults
+        self.usesRealICloudContainer = false
         self.backupEnvelopeURLProvider = backupEnvelopeURL
         self.injectedIOPrimitives = ioPrimitives
         self.eventLog = ICloudDriveSyncEventLog(capacity: config.eventLogCapacity)
@@ -502,6 +564,7 @@ public final class ICloudDriveSyncEngine: ObservableObject {
         manifestByteSize = Int64(defaults.integer(forKey: config.userDefaultsKeyPrefix + "manifestByteSize"))
         preferencesByteSize = Int64(defaults.integer(forKey: config.userDefaultsKeyPrefix + "preferencesByteSize"))
         untrackedByteSize = Int64(defaults.integer(forKey: config.userDefaultsKeyPrefix + "untrackedByteSize"))
+        lastUploadConfirmedAt = defaults.object(forKey: config.userDefaultsKeyPrefix + "lastUploadConfirmedAt") as? Date
     }
 
     /// Call once, after `dataSource` is set. Synchronously flags whether the
@@ -525,6 +588,19 @@ public final class ICloudDriveSyncEngine: ObservableObject {
         }
         networkMonitor.start()
 
+        if usesRealICloudContainer {
+            identityObserver = NotificationCenter.default.addObserver(
+                forName: .NSUbiquityIdentityDidChange,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.resetStateIfICloudAccountChanged() else { return }
+                    self.onICloudAccountChanged?()
+                }
+            }
+        }
+
         if hasPendingChanges {
             scheduleBackgroundSyncIfNeeded()
             scheduleAutoSyncIfNeeded()
@@ -533,7 +609,11 @@ public final class ICloudDriveSyncEngine: ObservableObject {
 
     deinit {
         pendingAutoSyncTask?.cancel()
+        uploadMonitorTask?.cancel()
         networkMonitor.cancel()
+        if let identityObserver {
+            NotificationCenter.default.removeObserver(identityObserver)
+        }
     }
 
     // MARK: Local-change notifications
@@ -647,7 +727,146 @@ public final class ICloudDriveSyncEngine: ObservableObject {
     }
     #endif
 
+    /// Re-reads from iCloud how much of the backup folder is actually
+    /// uploaded, into `uploadStatus` (and `lastUploadConfirmedAt` when it
+    /// all is). Cheap enough to call on every foreground.
+    public func refreshUploadStatus() async {
+        guard let backupURL = backupEnvelopeURL() else { return }
+        let directoryURL = backupURL.deletingLastPathComponent()
+        guard usesRealICloudContainer else {
+            uploadStatus = ICloudDriveUploadStatus(pendingFileCount: 0)
+            return
+        }
+        guard let fileURLs = try? await ICloudDriveFileIO.coordinatedListFiles(under: directoryURL) else { return }
+        let status = await ICloudDriveFileIO.uploadStatus(of: fileURLs)
+        uploadStatus = status
+        if status.isFullyUploaded, !fileURLs.isEmpty {
+            let now = Date()
+            lastUploadConfirmedAt = now
+            defaults.set(now, forKey: config.userDefaultsKeyPrefix + "lastUploadConfirmedAt")
+        }
+        if status.pendingFileCount > 0, status.errorDescription != nil {
+            logEvent("icloud_upload_stalled", [
+                "pending_count": String(status.pendingFileCount),
+                "quota_exceeded": String(status.isQuotaExceeded)
+            ], level: .warning)
+        }
+    }
+
+    /// Follows a just-finished sync until iCloud has uploaded it, so
+    /// `uploadStatus` turns over on its own instead of only on the next
+    /// explicit refresh. Gives up after two minutes — a longer wait means
+    /// no usable connection, and the next foreground refresh picks it up.
+    private func monitorUploadAfterSync() {
+        uploadMonitorTask?.cancel()
+        uploadMonitorTask = Task { [weak self] in
+            for _ in 0..<40 {
+                guard let self, !Task.isCancelled else { return }
+                await self.refreshUploadStatus()
+                if self.uploadStatus?.isFullyUploaded == true { return }
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
+    }
+
+    /// Finds out whether this account already has a backup, without
+    /// trusting the local copy of the iCloud container to be up to date —
+    /// right after an install it can be empty for a while even though a
+    /// backup exists, and an export made in that window replaces the
+    /// backup's index. Asks iCloud's own listing, and only answers
+    /// `.absent` after a small file written to the container has been
+    /// confirmed uploaded, i.e. after proof that iCloud is actually being
+    /// talked to right now. Anything short of that is `.undetermined`.
+    ///
+    /// Takes from under a second (the backup is already visible) to about a
+    /// minute and a half (never reaching iCloud). Meant for a host that
+    /// holds exports back with `canExportData()` until it knows.
+    public func checkForExistingBackup() async -> ICloudDriveBackupPresence {
+        guard let backupURL = backupEnvelopeURL() else { return .undetermined }
+        if ICloudDriveFileIO.ubiquitousItemExists(at: backupURL) { return .exists }
+        guard usesRealICloudContainer else { return .absent }
+
+        let directoryName = backupURL.deletingLastPathComponent().lastPathComponent
+        let query = NSMetadataQuery()
+        query.searchScopes = [NSMetadataQueryUbiquitousDocumentsScope]
+        query.predicate = NSPredicate(format: "%K == %@", NSMetadataItemFSNameKey, backupURL.lastPathComponent)
+        // Snapshot backups keep a file of the same name in their own
+        // subfolders; only the one directly inside the backup folder counts.
+        func isReported() -> Bool {
+            if ICloudDriveFileIO.ubiquitousItemExists(at: backupURL) { return true }
+            query.disableUpdates()
+            defer { query.enableUpdates() }
+            return (query.results as? [NSMetadataItem] ?? []).contains { item in
+                guard let url = item.value(forAttribute: NSMetadataItemURLKey) as? URL else { return false }
+                return url.deletingLastPathComponent().lastPathComponent == directoryName
+            }
+        }
+        guard query.start() else { return .undetermined }
+        defer { query.stop() }
+
+        let gatherDeadline = Date().addingTimeInterval(30)
+        while query.isGathering {
+            guard Date() < gatherDeadline else { return .undetermined }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        if isReported() {
+            try? FileManager.default.startDownloadingUbiquitousItem(at: backupURL)
+            return .exists
+        }
+
+        // Nothing listed — but that's also what an offline or just-installed
+        // device says. Prove a live round trip before believing it. The
+        // probe lives next to the backup folder, not in it, so that this
+        // device creating that folder can't collide with one iCloud hasn't
+        // delivered yet.
+        let probeURL = backupURL.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("SyncProbe-\(deviceID).json")
+        do {
+            try FileManager.default.createDirectory(at: probeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try await ICloudDriveFileIO.coordinatedWriteData(Data("{}".utf8), to: probeURL)
+        } catch {
+            return .undetermined
+        }
+        defer {
+            Task.detached(priority: .utility) {
+                try? await ICloudDriveFileIO.coordinatedDeleteItem(at: probeURL)
+            }
+        }
+
+        var isProbeUploaded = false
+        let uploadDeadline = Date().addingTimeInterval(45)
+        while Date() < uploadDeadline {
+            if isReported() {
+                try? FileManager.default.startDownloadingUbiquitousItem(at: backupURL)
+                return .exists
+            }
+            if await ICloudDriveFileIO.uploadStatus(of: [probeURL]).isFullyUploaded,
+               (try? probeURL.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem == true {
+                isProbeUploaded = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        guard isProbeUploaded else {
+            logEvent("icloud_backup_presence_undetermined", [:], level: .warning)
+            return .undetermined
+        }
+
+        // iCloud is live. Give its listing a little longer to mention a
+        // backup before concluding there isn't one.
+        let settleDeadline = Date().addingTimeInterval(10)
+        while Date() < settleDeadline {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if isReported() {
+                try? FileManager.default.startDownloadingUbiquitousItem(at: backupURL)
+                return .exists
+            }
+        }
+        return .absent
+    }
+
     public func refreshBackupStatus() async {
+        await refreshUploadStatus()
         guard let backupURL = backupEnvelopeURL() else {
             setSyncMessage(config.messages.iCloudDriveUnavailable, outcome: .failure(.iCloudUnavailable))
             finishSyncProgress(success: false)
@@ -724,6 +943,9 @@ public final class ICloudDriveSyncEngine: ObservableObject {
         }
         guard let dataSource else {
             throw ICloudDriveSyncError.dataSourceMissing
+        }
+        guard dataSource.canExportData() else {
+            throw ICloudDriveSyncError.readFailed(config.messages.exportNotReadyMessage)
         }
         guard let currentBackupURL = backupEnvelopeURL() else {
             throw ICloudDriveSyncError.iCloudUnavailable
@@ -1181,6 +1403,9 @@ public final class ICloudDriveSyncEngine: ObservableObject {
     }
 
     public func selectAutoSyncMode(_ mode: ICloudAutoSyncMode) {
+        // An explicit choice replaces whatever `clearUnrestoredBackup()`
+        // would otherwise have put back.
+        defaults.removeObject(forKey: autoSyncModeBeforeUnrestoredKey)
         autoSyncMode = mode
         persistAutoSyncMode()
         logEvent("icloud_auto_sync_mode_changed", ["mode": mode.rawValue], level: .info)
@@ -1352,7 +1577,7 @@ public final class ICloudDriveSyncEngine: ObservableObject {
                 continue
             }
 
-            if FileManager.default.fileExists(atPath: backupURL.path) {
+            if ICloudDriveFileIO.ubiquitousItemExists(at: backupURL) {
                 setSyncMessage(config.messages.restoringData, outcome: .warning(.restoringData))
                 _ = await restoreLatestBackupIfAvailable(showMissingBackupMessage: false)
                 break
@@ -1428,6 +1653,12 @@ public final class ICloudDriveSyncEngine: ObservableObject {
         // actually have pending changes — this is the whole point of the
         // Data/Preferences split: a settings-only change should never
         // re-upload the Data lane, and vice versa.
+        guard dataSource?.canExportData() ?? true else {
+            setSyncMessage(config.messages.exportNotReadyMessage, outcome: .warning(.exportNotReady))
+            logEvent("icloud_export_not_ready", ["automatic": String(isAutomatic)], level: .info)
+            return false
+        }
+
         let shouldExportData = !isAutomatic || hasPendingDataChanges
         let shouldExportPreferences = !isAutomatic || hasPendingPreferencesChange
 
@@ -1443,6 +1674,7 @@ public final class ICloudDriveSyncEngine: ObservableObject {
                 outcome: .success(isAutomatic ? .autoSynced : .synced)
             )
             finishSyncProgress(success: true)
+            monitorUploadAfterSync()
             onSyncSucceeded?(isAutomatic)
             return true
         } catch is CancellationError {
@@ -2286,7 +2518,7 @@ public final class ICloudDriveSyncEngine: ObservableObject {
 
     private var backupAppearsAvailable: Bool {
         guard let backupURL = backupEnvelopeURL() else { return false }
-        return FileManager.default.fileExists(atPath: backupURL.path)
+        return ICloudDriveFileIO.ubiquitousItemExists(at: backupURL)
     }
 
     private var shouldSuggestWiFiForRestore: Bool {
@@ -2630,8 +2862,18 @@ public final class ICloudDriveSyncEngine: ObservableObject {
         defaults.removeObject(forKey: config.userDefaultsKeyPrefix + "pendingRestore")
     }
 
+    private var autoSyncModeBeforeUnrestoredKey: String { config.userDefaultsKeyPrefix + "autoSyncModeBeforeUnrestored" }
+
     private func markUnrestoredBackup() {
         hasUnrestoredBackup = true
+        // Remembered so that getting past this — a later restore that
+        // works, or a deliberate overwrite — turns auto sync back on. It
+        // used to stay off for good after a single failed restore (one
+        // launch without a connection was enough), with nothing telling
+        // the person their backups had stopped.
+        if autoSyncMode != .off {
+            defaults.set(autoSyncMode.rawValue, forKey: autoSyncModeBeforeUnrestoredKey)
+        }
         autoSyncMode = .off
         persistAutoSyncMode()
         defaults.set(true, forKey: config.userDefaultsKeyPrefix + "unrestoredBackup")
@@ -2640,6 +2882,62 @@ public final class ICloudDriveSyncEngine: ObservableObject {
     private func clearUnrestoredBackup() {
         hasUnrestoredBackup = false
         defaults.removeObject(forKey: config.userDefaultsKeyPrefix + "unrestoredBackup")
+        if let rawMode = defaults.string(forKey: autoSyncModeBeforeUnrestoredKey),
+           let mode = ICloudAutoSyncMode(rawValue: rawMode) {
+            defaults.removeObject(forKey: autoSyncModeBeforeUnrestoredKey)
+            autoSyncMode = mode
+            persistAutoSyncMode()
+        }
+    }
+
+    // MARK: iCloud account identity
+
+    /// Compares the signed-in iCloud account with the one this engine's
+    /// saved state was built against and, if it's a different one, drops
+    /// that state: it describes another account's backup. Signed out is
+    /// not a change — the same account may well come back. Returns whether
+    /// a reset happened.
+    @discardableResult
+    private func resetStateIfICloudAccountChanged() -> Bool {
+        guard usesRealICloudContainer,
+              let token = FileManager.default.ubiquityIdentityToken else { return false }
+        let key = config.userDefaultsKeyPrefix + "iCloudIdentityToken"
+        let storedData = defaults.data(forKey: key)
+        let currentData = try? NSKeyedArchiver.archivedData(withRootObject: token, requiringSecureCoding: false)
+        defer {
+            if let currentData { defaults.set(currentData, forKey: key) }
+        }
+        guard let storedData else { return false }
+        if storedData == currentData { return false }
+        if let unarchiver = try? NSKeyedUnarchiver(forReadingFrom: storedData) {
+            unarchiver.requiresSecureCoding = false
+            let storedToken = unarchiver.decodeObject(forKey: NSKeyedArchiveRootObjectKey) as? NSObject
+            unarchiver.finishDecoding()
+            if storedToken?.isEqual(token) == true { return false }
+        }
+
+        pendingAutoSyncTask?.cancel()
+        uploadMonitorTask?.cancel()
+        setLastSyncAt(nil)
+        setBackupByteCount(0)
+        setLargeBackupWarningShown(false)
+        showLargeBackupWarning = false
+        clearUnrestoredBackup()
+        clearPendingRestore()
+        itemModifiedAtCache.removeAll()
+        clearPersistedItemModifiedAt()
+        itemByteSizeCache.removeAll()
+        clearPersistedItemByteSizeCache()
+        setEnvelopeByteSize(0)
+        setManifestByteSize(0)
+        setPreferencesByteSize(0)
+        setUntrackedByteSize(0)
+        pendingConflicts.removeAll()
+        uploadStatus = nil
+        lastUploadConfirmedAt = nil
+        defaults.removeObject(forKey: config.userDefaultsKeyPrefix + "lastUploadConfirmedAt")
+        logEvent("icloud_account_changed", [:], level: .warning)
+        return true
     }
 }
 

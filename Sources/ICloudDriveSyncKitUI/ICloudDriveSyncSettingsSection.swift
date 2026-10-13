@@ -233,6 +233,9 @@ public struct ICloudDriveSyncSettingsSection: View {
                     if let manualResult {
                         statusMessageRow(manualResult)
                     }
+                    if let uploadNotice {
+                        uploadNoticeRow(uploadNotice)
+                    }
                     thinSeparator
                     infoRow(iconName: "clock.arrow.circlepath", title: lastSyncTitle, value: lastSyncLabel)
                     thinSeparator
@@ -414,6 +417,35 @@ public struct ICloudDriveSyncSettingsSection: View {
                 .font(style.captionFont)
                 .foregroundStyle(result.isSuccess ? style.accentColor : style.errorColor)
                 .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 9)
+    }
+
+    /// What to say while a backup that has been written isn't in iCloud
+    /// yet — nothing once it is, or before there's any backup at all.
+    private var uploadNotice: (message: String, isError: Bool)? {
+        guard engine.lastSyncAt != nil, let status = engine.uploadStatus, !status.isFullyUploaded else { return nil }
+        if status.isQuotaExceeded {
+            return (engine.messages.uploadStorageFullMessage, true)
+        }
+        if let errorDescription = status.errorDescription {
+            return ("\(engine.messages.uploadFailedPrefix) \(errorDescription)", true)
+        }
+        return (engine.messages.uploadPendingMessage, false)
+    }
+
+    private func uploadNoticeRow(_ notice: (message: String, isError: Bool)) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: notice.isError ? "exclamationmark.icloud.fill" : "icloud.and.arrow.up")
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                .foregroundStyle(notice.isError ? style.errorColor : style.secondaryTextColor)
+            Text(notice.message)
+                .font(style.captionFont)
+                .foregroundStyle(notice.isError ? style.errorColor : style.secondaryTextColor)
+                .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }

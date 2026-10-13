@@ -185,6 +185,73 @@ final class PayloadDataSourceTests: XCTestCase {
         XCTAssertFalse(engine.hasPendingChanges)
     }
 
+    func testExportIsHeldBackWhileTheDataSourceSaysNotReady() async throws {
+        let tempCloud = TempDirectory()
+        let store = InMemoryCloudStore()
+        let backupURL = tempCloud.url.appendingPathComponent("Backup.json")
+        let source = try makeSource()
+        try source.replaceData(manifest: Data("manifest".utf8), items: ["a": Data("A".utf8)])
+        let gated = GatedDataSource(wrapping: source)
+        let engine = makeEngine(source: source, backupURL: backupURL, store: store)
+        engine.dataSource = gated
+        engine.notifyDataChanged(changedItemIDs: ["a"])
+
+        gated.isReady = false
+        await engine.syncManually()
+
+        let blockedWriteCount = await store.writeCallCount()
+        XCTAssertEqual(blockedWriteCount, 0)
+        XCTAssertEqual(engine.syncOutcome, .warning(.exportNotReady))
+        XCTAssertTrue(engine.hasPendingChanges)
+
+        gated.isReady = true
+        await engine.syncManually()
+
+        let writeCount = await store.writeCallCount()
+        XCTAssertGreaterThan(writeCount, 0)
+        XCTAssertTrue(engine.syncOutcome.isSuccess)
+        XCTAssertFalse(engine.hasPendingChanges)
+    }
+
+    func testAutoSyncModeComesBackAfterAnUnrestoredBackupIsResolved() async throws {
+        let tempCloud = TempDirectory()
+        let store = InMemoryCloudStore()
+        let backupURL = tempCloud.url.appendingPathComponent("Backup.json")
+        let source = try makeSource()
+        try source.replaceData(manifest: Data("manifest".utf8), items: ["a": Data("A".utf8)])
+        let engine = makeEngine(source: source, backupURL: backupURL, store: store)
+        engine.selectAutoSyncMode(.always)
+
+        // A backup that's there but can't be downloaded.
+        try Data().write(to: backupURL)
+        await store.setDownloadFailure(backupURL, error: TestFailure.notFound)
+        await engine.restoreManually()
+
+        XCTAssertTrue(engine.hasUnrestoredBackup)
+        XCTAssertEqual(engine.autoSyncMode, .off)
+
+        await engine.syncManually()
+
+        XCTAssertFalse(engine.hasUnrestoredBackup)
+        XCTAssertEqual(engine.autoSyncMode, .always)
+    }
+
+    func testCheckForExistingBackupSeesANotYetDownloadedPlaceholder() async throws {
+        let tempCloud = TempDirectory()
+        let store = InMemoryCloudStore()
+        let backupURL = tempCloud.url.appendingPathComponent("Backup.json")
+        let engine = makeEngine(source: try makeSource(), backupURL: backupURL, store: store)
+
+        let before = await engine.checkForExistingBackup()
+        XCTAssertEqual(before, .absent)
+
+        try Data().write(to: ICloudDriveFileIO.placeholderURL(for: backupURL))
+
+        XCTAssertTrue(ICloudDriveFileIO.ubiquitousItemExists(at: backupURL))
+        let after = await engine.checkForExistingBackup()
+        XCTAssertEqual(after, .exists)
+    }
+
     private func makeSource() throws -> ICloudDriveSyncPayloadDataSource {
         try ICloudDriveSyncPayloadDataSource(storageDirectory: tempDir.url.appendingPathComponent("Payload", isDirectory: true))
     }
@@ -213,4 +280,34 @@ final class PayloadDataSourceTests: XCTestCase {
         engine.dataSource = source
         return engine
     }
+}
+
+/// Forwards everything to a real data source, with a switch for
+/// `canExportData()`.
+private final class GatedDataSource: ICloudDriveSyncDataSource {
+    private let wrapped: ICloudDriveSyncPayloadDataSource
+    var isReady = true
+
+    init(wrapping wrapped: ICloudDriveSyncPayloadDataSource) {
+        self.wrapped = wrapped
+    }
+
+    func canExportData() -> Bool { isReady }
+    func hasLocalData() -> Bool { wrapped.hasLocalData() }
+    func allDataItemIDs() -> Set<String> { wrapped.allDataItemIDs() }
+    func exportData(
+        changedItemIDs: Set<String>?,
+        deletedItemIDs: Set<String>
+    ) -> (manifest: Data, items: [String: Data], modifiedAt: [String: Date]) {
+        wrapped.exportData(changedItemIDs: changedItemIDs, deletedItemIDs: deletedItemIDs)
+    }
+    func hostSchemaMetadata() -> ICloudDriveHostSchemaMetadata? { wrapped.hostSchemaMetadata() }
+    func validateRestoredHostSchemaMetadata(_ metadata: ICloudDriveHostSchemaMetadata?) throws {
+        try wrapped.validateRestoredHostSchemaMetadata(metadata)
+    }
+    func applyRestoredData(manifest: Data, items: [String: Data]) throws {
+        try wrapped.applyRestoredData(manifest: manifest, items: items)
+    }
+    func exportPreferences() -> Data { wrapped.exportPreferences() }
+    func applyRestoredPreferences(_ data: Data) throws { try wrapped.applyRestoredPreferences(data) }
 }

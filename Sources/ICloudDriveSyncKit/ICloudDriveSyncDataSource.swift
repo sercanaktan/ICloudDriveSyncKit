@@ -130,6 +130,14 @@ public protocol ICloudDriveSyncDataSource: AnyObject {
     /// do not have host schema metadata yet.
     func validateRestoredHostSchemaMetadata(_ metadata: ICloudDriveHostSchemaMetadata?) throws
 
+    /// Asked before every export, manual ones and snapshots included. Return
+    /// `false` while the host's data must not become the iCloud copy yet —
+    /// it couldn't load its own store this launch, or it hasn't settled
+    /// whether an older backup still needs restoring (see
+    /// `ICloudDriveSyncEngine.checkForExistingBackup()`). Nothing is
+    /// written and every pending change stays pending. Defaults to `true`.
+    func canExportData() -> Bool
+
     // MARK: Preferences
 
     /// Export the app's current preferences/settings as a single opaque
@@ -152,4 +160,6 @@ public extension ICloudDriveSyncDataSource {
     }
 
     func validateRestoredHostSchemaMetadata(_ metadata: ICloudDriveHostSchemaMetadata?) throws {}
+
+    func canExportData() -> Bool { true }
 }
